@@ -1,27 +1,44 @@
-"""Library Management System — console app (PS 85)."""
+"""PS 85: Console-based Library Management System."""
 
-FILENAME = "library.txt"
-STARTING_ID = 101
+import os
+from pathlib import Path
+import tempfile
+
+DATA_FILE = Path(__file__).with_name("library.txt")
+VALID_STATUSES = {"available": "Available", "issued": "Issued"}
 
 
-def load_books():
-    books = []
+def load_books(filepath: Path = DATA_FILE) -> list[dict[str, str]]:
+    """Load book records from the pipe-delimited data file."""
+    books: list[dict[str, str]] = []
     try:
-        with open(FILENAME, "r", encoding="utf-8") as file:
-            for line in file:
-                line = line.strip()
+        with filepath.open("r", encoding="utf-8") as f:
+            for line_num, raw_line in enumerate(f, start=1):
+                line = raw_line.strip()
                 if not line:
                     continue
-                parts = line.split("|")
+                parts = [part.strip() for part in line.split("|")]
                 if len(parts) < 4:
+                    print(f"Skipping malformed record on line {line_num}.")
                     continue
+                raw_status = parts[3].lower()
+                status = VALID_STATUSES.get(raw_status)
+                if status is None:
+                    print(
+                        f"Skipping record {parts[0]} on line {line_num}: "
+                        f"invalid status '{parts[3]}'."
+                    )
+                    continue
+                member = parts[4] if len(parts) > 4 else ""
+                if status == "Available":
+                    member = ""
                 books.append(
                     {
                         "id": parts[0],
                         "title": parts[1],
                         "author": parts[2],
-                        "status": parts[3],
-                        "member": parts[4] if len(parts) > 4 else "",
+                        "status": status,
+                        "member": member,
                     }
                 )
     except FileNotFoundError:
@@ -29,49 +46,83 @@ def load_books():
     return books
 
 
-def save_books(books):
-    with open(FILENAME, "w", encoding="utf-8") as file:
-        for book in books:
-            file.write(
-                f"{book['id']}|{book['title']}|{book['author']}|"
-                f"{book['status']}|{book.get('member', '')}\n"
-            )
+def save_books(books: list[dict[str, str]], filepath: Path = DATA_FILE) -> None:
+    """Persist book records atomically using a temporary file."""
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "|".join(
+            [
+                book["id"],
+                book["title"],
+                book["author"],
+                book["status"],
+                book.get("member", ""),
+            ]
+        )
+        for book in books
+    ]
+    content = "\n".join(lines) + ("\n" if lines else "")
+
+    fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, prefix=".library_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(content)
+        os.replace(tmp_path, filepath)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
-def next_book_id(books):
-    if not books:
-        return f"B{STARTING_ID}"
-    numbers = []
+def next_book_id(books: list[dict[str, str]]) -> str:
+    """Generate the next sequential book ID starting at B101."""
+    max_num = 100
     for book in books:
-        book_id = book["id"]
+        book_id = book.get("id", "").upper()
         if book_id.startswith("B") and book_id[1:].isdigit():
-            numbers.append(int(book_id[1:]))
-    next_number = max(numbers) + 1 if numbers else STARTING_ID
-    return f"B{next_number}"
+            max_num = max(max_num, int(book_id[1:]))
+    return f"B{max_num + 1}"
 
 
-def format_book(book):
-    return f"{book['id']} | {book['title']} | {book['author']} | {book['status']}"
+def prompt_non_empty(prompt_text: str) -> str:
+    """Prompt until the user provides a non-empty string without '|'."""
+    while True:
+        value = input(prompt_text).strip()
+        if not value:
+            print("Input cannot be empty. Please try again.")
+            continue
+        if "|" in value:
+            print("Input cannot contain the '|' character. Please try again.")
+            continue
+        return value
 
 
-def find_book(books, book_id):
+def format_book(book: dict[str, str]) -> str:
+    """Format a single book record for display."""
+    status_display = book["status"]
+    if book["status"] == "Issued" and book.get("member"):
+        status_display = f"Issued to {book['member']}"
+    return f"{book['id']} | {book['title']} | {book['author']} | {status_display}"
+
+
+def available_count(books: list[dict[str, str]]) -> int:
+    """Return the number of books currently available."""
+    return sum(1 for book in books if book["status"] == "Available")
+
+
+def find_book_by_id(books: list[dict[str, str]], book_id: str) -> dict[str, str] | None:
+    """Find a book by ID (case-insensitive)."""
+    target = book_id.strip().upper()
     for book in books:
-        if book["id"].upper() == book_id.upper():
+        if book["id"].upper() == target:
             return book
     return None
 
 
-def available_count(books):
-    return sum(1 for book in books if book["status"] == "Available")
-
-
-def add_book(books):
-    title = input("Title: ").strip()
-    author = input("Author: ").strip()
-    if not title or not author:
-        print("Title and author are required.")
-        return
-
+def add_book(books: list[dict[str, str]], filepath: Path = DATA_FILE) -> None:
+    """Add a new book and save immediately."""
+    title = prompt_non_empty("Enter book title: ")
+    author = prompt_non_empty("Enter author name: ")
     book = {
         "id": next_book_id(books),
         "title": title,
@@ -80,64 +131,56 @@ def add_book(books):
         "member": "",
     }
     books.append(book)
-    print(f"Book added. ID: {format_book(book)}")
+    save_books(books, filepath)
+    print(f"Book added: {format_book(book)}")
 
 
-def issue_book(books):
-    book_id = input("Book ID: ").strip()
-    book = find_book(books, book_id)
+def issue_book(books: list[dict[str, str]], filepath: Path = DATA_FILE) -> None:
+    """Issue an available book to a member and save immediately."""
+    book_id = input("Enter book ID to issue: ").strip()
+    book = find_book_by_id(books, book_id)
     if book is None:
-        print(f"Book ID {book_id} not found.")
+        print("Book not found.")
         return
     if book["status"] == "Issued":
-        print(f"Book {book['id']} is already issued. Cannot issue again.")
+        borrower = book.get("member") or "another member"
+        print(f"Book '{book['title']}' is already issued to {borrower}.")
         return
-
-    member = input("Member: ").strip()
-    if not member:
-        print("Member name is required.")
-        return
-
+    member = prompt_non_empty("Enter member name: ")
     book["status"] = "Issued"
     book["member"] = member
-    print(f"Book {book['id']} issued to {member}. Status: Issued")
-    print(f"Available books: {available_count(books)}")
+    save_books(books, filepath)
+    print(f"Book '{book['title']}' issued to {member}.")
+    print(f"Available books remaining: {available_count(books)}")
 
 
-def return_book(books):
-    book_id = input("Book ID: ").strip()
-    book = find_book(books, book_id)
+def return_book(books: list[dict[str, str]], filepath: Path = DATA_FILE) -> None:
+    """Return an issued book and save immediately."""
+    book_id = input("Enter book ID to return: ").strip()
+    book = find_book_by_id(books, book_id)
     if book is None:
-        print(f"Book ID {book_id} not found.")
+        print("Book not found.")
         return
     if book["status"] == "Available":
-        print(f"Book {book['id']} is already available.")
+        print(f"Book '{book['title']}' is already marked as Available.")
         return
-
     book["status"] = "Available"
     book["member"] = ""
-    print(f"Book {book['id']} returned. Status: Available")
+    save_books(books, filepath)
+    print(f"Book '{book['title']}' returned successfully.")
 
 
-def search_books(books):
-    print("1. Search by title")
-    print("2. Search by author")
-    choice = input("Choose search type: ").strip()
-    if choice == "1":
-        field = "title"
-        term = input("Title: ").strip().lower()
-    elif choice == "2":
-        field = "author"
-        term = input("Author: ").strip().lower()
-    else:
-        print("Invalid search option.")
+def search_books(books: list[dict[str, str]]) -> None:
+    """Search books by title or author (case-insensitive substring)."""
+    query = input("Enter title or author to search: ").strip().lower()
+    if not query:
+        print("Search query cannot be empty.")
         return
-
-    if not term:
-        print("Search term is required.")
-        return
-
-    matches = [book for book in books if term in book[field].lower()]
+    matches = [
+        book
+        for book in books
+        if query in book["title"].lower() or query in book["author"].lower()
+    ]
     if not matches:
         print("No matching books found.")
         return
@@ -145,7 +188,8 @@ def search_books(books):
         print(format_book(book))
 
 
-def display_all(books):
+def view_books(books: list[dict[str, str]]) -> None:
+    """Display all books in the library."""
     if not books:
         print("No books in the library.")
         return
@@ -153,8 +197,9 @@ def display_all(books):
         print(format_book(book))
 
 
-def show_menu():
-    print("\n===== Library Management System =====")
+def print_menu() -> None:
+    """Print the main interactive menu."""
+    print("\n--- Library Management System ---")
     print("1. Add book")
     print("2. Issue book")
     print("3. Return book")
@@ -163,27 +208,32 @@ def show_menu():
     print("6. Exit")
 
 
-def main():
-    books = load_books()
-    while True:
-        show_menu()
-        choice = input("Enter option: ").strip()
-        if choice == "1":
-            add_book(books)
-        elif choice == "2":
-            issue_book(books)
-        elif choice == "3":
-            return_book(books)
-        elif choice == "4":
-            search_books(books)
-        elif choice == "5":
-            display_all(books)
-        elif choice == "6":
-            save_books(books)
-            print("Data saved to library.txt. Goodbye.")
-            break
-        else:
-            print("Invalid option. Please choose 1-6.")
+def main() -> None:
+    """Run the interactive library console loop."""
+    books = load_books(DATA_FILE)
+    try:
+        while True:
+            print_menu()
+            choice = input("Choose an option (1-6): ").strip()
+            if choice == "1":
+                add_book(books, DATA_FILE)
+            elif choice == "2":
+                issue_book(books, DATA_FILE)
+            elif choice == "3":
+                return_book(books, DATA_FILE)
+            elif choice == "4":
+                search_books(books)
+            elif choice == "5":
+                view_books(books)
+            elif choice == "6":
+                print("Goodbye!")
+                break
+            else:
+                print("Invalid choice. Please enter a number from 1 to 6.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nExiting safely...")
+    finally:
+        save_books(books, DATA_FILE)
 
 
 if __name__ == "__main__":
